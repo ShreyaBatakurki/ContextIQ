@@ -1,20 +1,26 @@
 
-import io
 import os
+import io
 import csv
 import re
+import logging
+from typing import TypedDict
 
-from docx import Document as DocxDocument
 from dotenv import load_dotenv
-from google import genai
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from pypdf import PdfReader
-from sentence_transformers import SentenceTransformer
-from sqlalchemy import delete, select, func
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from sqlalchemy import select, func, delete
 from sqlalchemy.orm import Session
 
+from pypdf import PdfReader
+from docx import Document as DocxDocument
+
+from sentence_transformers import SentenceTransformer, CrossEncoder
+from google import genai
+
+from langgraph.graph import StateGraph, START, END
+
 from app.database import engine
-from app.models import Chunk, Document
+from app.models import Document, Chunk
 
 
 # --------------------------------------------------
@@ -23,140 +29,133 @@ from app.models import Chunk, Document
 
 load_dotenv()
 
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
 app = FastAPI(
     title="ContextIQ",
     description="Agentic Enterprise Knowledge Assistant",
-    version="1.0.0",
+    version="2.0.0"
 )
 
-_model = None
-_reranker = None
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+
+_embedding_model = None
+_reranker_model = None
 
 
-# --------------------------------------------------
-# MODEL INITIALIZATION
-# --------------------------------------------------
-
-def get_model():
-    global _model
-
-    if _model is None:
-        _model = SentenceTransformer("all-MiniLM-L6-v2")
-
-    return _model
-
-
-def get_reranker():
-    global _reranker
-
-    if _reranker is None:
-        from sentence_transformers import CrossEncoder
-
-        _reranker = CrossEncoder(
-            "cross-encoder/ms-marco-MiniLM-L-6-v2"
-        )
-
-    return _reranker
-
-
-# --------------------------------------------------
-# QUERY REWRITING
-# --------------------------------------------------
-
-def rewrite_query(q: str) -> str:
+def get_gemini_client():
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
         raise HTTPException(
-            500,
-            "GEMINI_API_KEY is missing in .env"
+            status_code=500,
+            detail="GEMINI_API_KEY is missing in .env"
         )
 
-    prompt = (
-        "You are a query rewriting assistant for an enterprise RAG system. "
-        "Rewrite the user's question into a clear, specific search query "
-        "that improves document retrieval. "
-        "Preserve the original meaning and important entities. "
-        "Do not answer the question. "
-        "Do not invent facts or assumptions. "
-        "Return only the rewritten search query.\n\n"
-        f"Original question: {q}"
-    )
+    return genai.Client(api_key=api_key)
 
-    try:
-        client = genai.Client(api_key=api_key)
 
-        response = client.models.generate_content(
-            model=os.getenv("LLM_MODEL", "gemini-2.5-flash"),
-            contents=prompt,
+def get_embedding_model():
+    global _embedding_model
+
+    if _embedding_model is None:
+        _embedding_model = SentenceTransformer(
+            "all-MiniLM-L6-v2"
         )
 
-        rewritten = (response.text or "").strip()
+    return _embedding_model
 
-        return rewritten if rewritten else q
 
-    except Exception:
-        # Continue retrieval using the original question
-        return q
+def get_reranker():
+    global _reranker_model
+
+    if _reranker_model is None:
+        _reranker_model = CrossEncoder(
+            "cross-encoder/ms-marco-MiniLM-L-6-v2"
+        )
+
+    return _reranker_model
 
 
 # --------------------------------------------------
-# DOCUMENT CHUNKING
+# TEXT EXTRACTION
+# --------------------------------------------------
+
+def extract_text(file_bytes: bytes, filename: str) -> str:
+
+    extension = filename.lower().split(".")[-1]
+
+    if extension == "pdf":
+        reader = PdfReader(io.BytesIO(file_bytes))
+
+        return "\n".join(
+            page.extract_text() or ""
+            for page in reader.pages
+        )
+
+    elif extension == "docx":
+        document = DocxDocument(io.BytesIO(file_bytes))
+
+        return "\n".join(
+            paragraph.text
+            for paragraph in document.paragraphs
+        )
+
+    elif extension == "csv":
+        decoded = file_bytes.decode(
+            "utf-8-sig",
+            errors="replace"
+        )
+
+        reader = csv.reader(io.StringIO(decoded))
+
+        return "\n".join(
+            " | ".join(row)
+            for row in reader
+        )
+
+    elif extension in ["txt", "md"]:
+        return file_bytes.decode(
+            "utf-8",
+            errors="replace"
+        )
+
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file format"
+        )
+
+
+# --------------------------------------------------
+# TEXT CHUNKING
 # --------------------------------------------------
 
 def chunk_text(
     text: str,
     size: int = 500,
     overlap: int = 100
-):
-    text = text.strip()
+) -> list[str]:
 
-    if not text:
+    words = text.split()
+
+    if not words:
         return []
 
-    units = []
-
-    for part in re.split(
-        r"\n\s*\n|(?<=[.!?])\s+|\n",
-        text
-    ):
-        part = part.strip()
-
-        while len(part) > size:
-            cut = part.rfind(" ", 0, size)
-            cut = cut if cut > 0 else size
-
-            units.append(part[:cut])
-            part = part[cut:].strip()
-
-        if part:
-            units.append(part)
-
     chunks = []
-    current = ""
+    start = 0
 
-    for unit in units:
-        if current and len(current) + len(unit) + 1 > size:
-            chunks.append(current)
+    while start < len(words):
 
-            tail = current[-overlap:]
-            tail = (
-                tail[tail.find(" ") + 1:]
-                if " " in tail
-                else tail
-            )
+        end = start + size
 
-            current = f"{tail}\n{unit}"
+        chunk = " ".join(words[start:end])
 
-        else:
-            current = (
-                f"{current}\n{unit}"
-                if current
-                else unit
-            )
+        if chunk.strip():
+            chunks.append(chunk)
 
-    if current:
-        chunks.append(current)
+        start += size - overlap
 
     return chunks
 
@@ -165,7 +164,7 @@ def chunk_text(
 # DOCUMENT INDEXING
 # --------------------------------------------------
 
-def index_document(session: Session, doc: Document) -> int:
+def index_document(session: Session, doc: Document):
 
     session.execute(
         delete(Chunk).where(
@@ -173,268 +172,159 @@ def index_document(session: Session, doc: Document) -> int:
         )
     )
 
-    pieces = chunk_text(doc.content or "")
+    text_chunks = chunk_text(doc.content or "")
 
-    if not pieces:
+    if not text_chunks:
         session.commit()
-        return 0
+        return
 
-    vectors = get_model().encode(
-        pieces,
+    model = get_embedding_model()
+
+    embeddings = model.encode(
+        text_chunks,
         normalize_embeddings=True
     )
 
-    for i, (piece, vec) in enumerate(
-        zip(pieces, vectors)
-    ):
-        session.add(
-            Chunk(
-                document_id=doc.id,
-                chunk_index=i,
-                content=piece,
-                embedding=vec.tolist(),
-            )
+    for index, content in enumerate(text_chunks):
+
+        chunk = Chunk(
+            document_id=doc.id,
+            chunk_index=index,
+            content=content,
+            embedding=embeddings[index].tolist()
         )
+
+        session.add(chunk)
 
     session.commit()
 
-    return len(pieces)
+
+# --------------------------------------------------
+# QUERY EMBEDDING
+# --------------------------------------------------
+
+def embed_query(query: str):
+
+    model = get_embedding_model()
+
+    embedding = model.encode(
+        query,
+        normalize_embeddings=True
+    )
+
+    return embedding.tolist()
 
 
 # --------------------------------------------------
-# BASIC ENDPOINTS
+# QUERY REWRITING
 # --------------------------------------------------
 
-@app.get("/")
-def home():
-    return {
-        "message": "Welcome to ContextIQ!",
-        "status": "running"
-    }
+def rewrite_query(q: str) -> str:
 
+    try:
 
-@app.get("/health")
-def health_check():
-    return {
-        "status": "healthy",
-        "project": "ContextIQ"
-    }
+        client = get_gemini_client()
 
-
-# --------------------------------------------------
-# DOCUMENT UPLOAD
-# --------------------------------------------------
-
-@app.post("/upload")
-async def upload_document(
-    file: UploadFile = File(...)
-):
-
-    data = await file.read()
-
-    name = file.filename or "unknown"
-    lower = name.lower()
-
-    # PDF extraction
-    if lower.endswith(".pdf"):
-
-        try:
-            reader = PdfReader(
-                io.BytesIO(data)
-            )
-
-            text = "\n".join(
-                page.extract_text() or ""
-                for page in reader.pages
-            )
-
-        except Exception:
-            raise HTTPException(
-                400,
-                "Could not read this PDF"
-            )
-
-        meta = {
-            "type": "pdf",
-            "pages": len(reader.pages)
-        }
-
-    # DOCX extraction
-    elif lower.endswith(".docx"):
-
-        try:
-            d = DocxDocument(
-                io.BytesIO(data)
-            )
-
-        except Exception:
-            raise HTTPException(
-                400,
-                "Could not read this DOCX"
-            )
-
-        lines = [
-            p.text
-            for p in d.paragraphs
-            if p.text.strip()
-        ]
-
-        for table in d.tables:
-            for row in table.rows:
-                lines.append(
-                    " | ".join(
-                        c.text.strip()
-                        for c in row.cells
-                    )
-                )
-
-        text = "\n".join(lines)
-
-        meta = {
-            "type": "docx"
-        }
-
-    # CSV extraction
-    elif lower.endswith(".csv"):
-
-        rows = list(
-            csv.DictReader(
-                io.StringIO(
-                    data.decode(
-                        "utf-8",
-                        errors="ignore"
-                    )
-                )
-            )
+        prompt = (
+            "You are a query rewriting assistant for an enterprise "
+            "RAG system. Rewrite the user's question into a clear, "
+            "specific search query that improves document retrieval. "
+            "Preserve the original meaning. Do not answer the question. "
+            "Do not introduce unsupported facts. "
+            "Return only the rewritten query.\n\n"
+            f"Original question: {q}"
         )
 
-        text = "\n".join(
-            " | ".join(
-                f"{k}: {v}"
-                for k, v in row.items()
-            )
-            for row in rows
+        response = client.models.generate_content(
+            model=LLM_MODEL,
+            contents=prompt
         )
 
-        meta = {
-            "type": "csv",
-            "rows": len(rows)
-        }
+        rewritten = (response.text or "").strip()
 
-    # TXT and Markdown extraction
-    elif lower.endswith((".txt", ".md")):
+        return rewritten if rewritten else q
 
-        text = data.decode(
-            "utf-8",
-            errors="ignore"
-        )
+    except Exception as error:
 
-        meta = {
-            "type": "text"
-        }
+        logger.warning("Query rewriting failed: %s", error)
 
-    else:
-        raise HTTPException(
-            400,
-            "Supported files: PDF, DOCX, CSV, TXT, MD"
-        )
-
-    if not text.strip():
-        raise HTTPException(
-            400,
-            "The uploaded document contains no extractable text."
-        )
-
-    with Session(engine) as session:
-
-        doc = Document(
-            filename=name,
-            content=text,
-            doc_metadata=meta
-        )
-
-        session.add(doc)
-        session.commit()
-        session.refresh(doc)
-
-        n_chunks = index_document(
-            session,
-            doc
-        )
-
-        return {
-            "id": doc.id,
-            "filename": doc.filename,
-            "characters": len(text),
-            "chunks": n_chunks
-        }
+        return q
 
 
 # --------------------------------------------------
-# DOCUMENT LISTING
+# QUERY DECOMPOSITION
 # --------------------------------------------------
 
-@app.get("/documents")
-def list_documents():
+def decompose_query(q: str) -> list[str]:
 
-    with Session(engine) as session:
+    try:
 
-        docs = session.scalars(
-            select(Document).order_by(
-                Document.id
-            )
-        ).all()
+        client = get_gemini_client()
 
-        return [
-            {
-                "id": d.id,
-                "filename": d.filename,
-                "characters": len(d.content or ""),
-                "metadata": d.doc_metadata,
-                "created_at": d.created_at
-            }
-            for d in docs
-        ]
+        prompt = (
+            "You are a query decomposition assistant for an enterprise "
+            "RAG system. Analyze the user's question. "
+            "Break complex questions into 2 to 4 independent search "
+            "queries. For a simple question, return one query. "
+            "Preserve the original meaning. "
+            "Do not answer the question. "
+            "Return one search query per line without numbering.\n\n"
+            f"User question: {q}"
+        )
+
+        response = client.models.generate_content(
+            model=LLM_MODEL,
+            contents=prompt
+        )
+
+        lines = (response.text or "").strip().splitlines()
+
+        queries = []
+
+        for line in lines:
+
+            cleaned = re.sub(
+                r"^\s*(?:[-*]|\d+[.)])\s*",
+                "",
+                line
+            ).strip()
+
+            if (
+                cleaned
+                and cleaned.lower() not in [
+                    item.lower() for item in queries
+                ]
+            ):
+                queries.append(cleaned)
+
+        return queries[:4] if queries else [q]
+
+    except Exception as error:
+
+        logger.warning("Query decomposition failed: %s", error)
+
+        return [q]
 
 
 # --------------------------------------------------
 # HYBRID SEARCH
-# SEMANTIC + FULL-TEXT + RRF
 # --------------------------------------------------
 
 def hybrid_search(
     session: Session,
     q: str,
-    k: int = 5
-):
+    k: int = 10
+) -> list[dict]:
 
-    qvec = get_model().encode(
-        q,
-        normalize_embeddings=True
-    ).tolist()
+    query_embedding = embed_query(q)
+
+    # Semantic vector search
 
     distance = Chunk.embedding.cosine_distance(
-        qvec
+        query_embedding
     )
 
-    # PostgreSQL full-text search
-    search_query = func.plainto_tsquery(
-        "english",
-        q
-    )
-
-    search_vector = func.to_tsvector(
-        "english",
-        Chunk.content
-    )
-
-    lexical_rank = func.ts_rank_cd(
-        search_vector,
-        search_query
-    )
-
-    # 1. Semantic vector search
-    vector_rows = session.execute(
+    vector_statement = (
         select(
             Chunk,
             Document.filename,
@@ -442,101 +332,91 @@ def hybrid_search(
         )
         .join(
             Document,
-            Document.id == Chunk.document_id
+            Chunk.document_id == Document.id
         )
+        .where(Chunk.embedding.is_not(None))
         .order_by(distance)
-        .limit(k * 3)
+        .limit(k)
+    )
+
+    vector_results = session.execute(
+        vector_statement
     ).all()
 
-    # 2. Keyword-based full-text search
-    keyword_rows = session.execute(
+    # PostgreSQL full-text keyword search
+
+    search_query = func.plainto_tsquery(
+        "english",
+        q
+    )
+
+    text_vector = func.to_tsvector(
+        "english",
+        Chunk.content
+    )
+
+    rank = func.ts_rank_cd(
+        text_vector,
+        search_query
+    )
+
+    keyword_statement = (
         select(
             Chunk,
             Document.filename,
-            lexical_rank.label("lexical_score")
+            rank.label("rank")
         )
         .join(
             Document,
-            Document.id == Chunk.document_id
+            Chunk.document_id == Document.id
         )
         .where(
-            search_vector.op("@@")(
-                search_query
-            )
+            text_vector.op("@@")(search_query)
         )
-        .order_by(
-            lexical_rank.desc()
-        )
-        .limit(k * 3)
+        .order_by(rank.desc())
+        .limit(k)
+    )
+
+    keyword_results = session.execute(
+        keyword_statement
     ).all()
 
-    # 3. Reciprocal Rank Fusion
-    rrf_scores = {}
-    chunk_data = {}
+    # Reciprocal Rank Fusion
 
-    rrf_constant = 60
+    fused = {}
 
-    for rank, (chunk, filename, dist) in enumerate(
-        vector_rows,
-        start=1
-    ):
+    def add_result(rows):
 
-        chunk_id = chunk.id
+        for position, row in enumerate(rows, start=1):
 
-        rrf_scores[chunk_id] = (
-            rrf_scores.get(chunk_id, 0)
-            + 1 / (rrf_constant + rank)
-        )
+            chunk = row[0]
+            filename = row[1]
 
-        chunk_data[chunk_id] = {
-            "document": filename,
-            "chunk_index": chunk.chunk_index,
-            "distance": round(float(dist), 4),
-            "content": chunk.content
-        }
+            chunk_id = chunk.id
 
-    for rank, (chunk, filename, score) in enumerate(
-        keyword_rows,
-        start=1
-    ):
+            if chunk_id not in fused:
 
-        chunk_id = chunk.id
+                fused[chunk_id] = {
+                    "id": chunk.id,
+                    "document_id": chunk.document_id,
+                    "filename": filename,
+                    "content": chunk.content,
+                    "chunk_index": chunk.chunk_index,
+                    "rrf_score": 0.0
+                }
 
-        rrf_scores[chunk_id] = (
-            rrf_scores.get(chunk_id, 0)
-            + 1 / (rrf_constant + rank)
-        )
+            fused[chunk_id]["rrf_score"] += (
+                1.0 / (60 + position)
+            )
 
-        if chunk_id not in chunk_data:
+    add_result(vector_results)
+    add_result(keyword_results)
 
-            chunk_data[chunk_id] = {
-                "document": filename,
-                "chunk_index": chunk.chunk_index,
-                "distance": None,
-                "content": chunk.content
-            }
-
-    # 4. Combine rankings
-    ranked_ids = sorted(
-        rrf_scores,
-        key=lambda chunk_id: rrf_scores[chunk_id],
+    return sorted(
+        fused.values(),
+        key=lambda item: item["rrf_score"],
         reverse=True
     )[:k]
-
-    results = []
-
-    for chunk_id in ranked_ids:
-
-        item = chunk_data[chunk_id].copy()
-
-        item["rrf_score"] = round(
-            rrf_scores[chunk_id],
-            6
-        )
-
-        results.append(item)
-
-    return results
 
 
 # --------------------------------------------------
@@ -545,238 +425,663 @@ def hybrid_search(
 
 def rerank_results(
     q: str,
-    results: list,
+    results: list[dict],
     top_k: int = 5
-):
+) -> list[dict]:
 
     if not results:
         return []
 
     reranker = get_reranker()
 
-    # Pair the question with every retrieved chunk
     pairs = [
-        (q, result["content"])
-        for result in results
+        (q, item["content"])
+        for item in results
     ]
 
-    # Calculate relevance scores
     scores = reranker.predict(pairs)
 
-    # Attach scores to results
-    for result, score in zip(
-        results,
-        scores
-    ):
+    ranked_results = []
 
-        result["rerank_score"] = round(
-            float(score),
-            4
-        )
+    for item, score in zip(results, scores):
 
-    # Sort by Cross-Encoder score
-    reranked_results = sorted(
-        results,
-        key=lambda x: x["rerank_score"],
+        updated = item.copy()
+
+        updated["rerank_score"] = float(score)
+
+        ranked_results.append(updated)
+
+    ranked_results.sort(
+        key=lambda item: item["rerank_score"],
         reverse=True
     )
 
-    return reranked_results[:top_k]
+    return ranked_results[:top_k]
 
 
 # --------------------------------------------------
-# QUERY REWRITING TEST ENDPOINT
+# LANGGRAPH STATE
 # --------------------------------------------------
 
-@app.get("/rewrite-test")
-def rewrite_test(q: str):
+class AgentState(TypedDict):
 
-    rewritten = rewrite_query(q)
+    question: str
+    rewritten_query: str
+    sub_queries: list[str]
+
+    candidates: list[dict]
+    sources: list[dict]
+
+    context_sufficient: bool
+    retry_count: int
+
+    answer: str
+
+
+# --------------------------------------------------
+# AGENT NODE 1: ANALYZE QUESTION
+# --------------------------------------------------
+
+def analyze_question(state: AgentState):
+
+    question = state["question"]
+
+    rewritten = rewrite_query(question)
+
+    sub_queries = decompose_query(rewritten)
+
+    logger.info(
+        "Generated %s retrieval queries",
+        len(sub_queries)
+    )
 
     return {
-        "original_query": q,
-        "rewritten_query": rewritten
+        "rewritten_query": rewritten,
+        "sub_queries": sub_queries
     }
 
 
 # --------------------------------------------------
-# RERANKING TEST ENDPOINT
+# AGENT NODE 2: RETRIEVE DOCUMENTS
 # --------------------------------------------------
 
-@app.get("/rerank-test")
-def rerank_test(
-    q: str,
-    k: int = 5
-):
+def retrieve_documents(state: AgentState):
 
-    if k < 1 or k > 50:
-        raise HTTPException(
-            400,
-            "k must be between 1 and 50"
-        )
+    all_candidates = {}
 
     with Session(engine) as session:
 
-        candidates = hybrid_search(
-            session,
-            q,
-            k * 3
-        )
+        for query in state["sub_queries"]:
 
-        sources = rerank_results(
-            q,
-            candidates,
-            k
-        )
-
-    return sources
-
-
-# --------------------------------------------------
-# HYBRID SEARCH ENDPOINT
-# --------------------------------------------------
-
-@app.get("/search")
-def search(
-    q: str,
-    k: int = 5
-):
-
-    if k < 1 or k > 50:
-        raise HTTPException(
-            400,
-            "k must be between 1 and 50"
-        )
-
-    with Session(engine) as session:
-
-        return hybrid_search(
-            session,
-            q,
-            k
-        )
-
-
-# --------------------------------------------------
-# MAIN RAG QUESTION-ANSWERING ENDPOINT
-# QUERY REWRITING + HYBRID SEARCH
-# + RERANKING + GEMINI
-# --------------------------------------------------
-
-@app.get("/ask")
-def ask(
-    q: str,
-    k: int = 4
-):
-
-    if k < 1 or k > 50:
-        raise HTTPException(
-            400,
-            "k must be between 1 and 50"
-        )
-
-    api_key = os.getenv("GEMINI_API_KEY")
-
-    if not api_key:
-        raise HTTPException(
-            500,
-            "GEMINI_API_KEY is missing in .env"
-        )
-
-    # 1. Rewrite the original question
-    rewritten_q = rewrite_query(q)
-
-    # 2. Retrieve candidate chunks using hybrid search
-    with Session(engine) as session:
-
-        candidates = hybrid_search(
-            session,
-            rewritten_q,
-            k * 3
-        )
-
-        # 3. Rerank retrieved chunks
-        sources = rerank_results(
-            rewritten_q,
-            candidates,
-            k
-        )
-
-    if not sources:
-
-        return {
-            "answer": "No documents have been indexed yet.",
-            "original_query": q,
-            "rewritten_query": rewritten_q,
-            "sources": []
-        }
-
-    # 4. Prepare context with source numbering
-    context = "\n\n".join(
-        f"[{i + 1}] "
-        f"({s['document']}, chunk {s['chunk_index']})\n"
-        f"{s['content']}"
-        for i, s in enumerate(sources)
-    )
-
-    # 5. Prepare grounded answer prompt
-    prompt = (
-        "You are ContextIQ, an enterprise knowledge assistant. "
-        "Answer the user's original question using ONLY the "
-        "provided context. "
-        "Do not use outside knowledge or invent information. "
-        "Cite the sources you used like [1] or [2]. "
-        "If the context does not contain the answer, say "
-        "'I could not find the answer in the uploaded documents.'\n\n"
-        f"Context:\n{context}\n\n"
-        f"Original question: {q}\n\n"
-        "Answer:"
-    )
-
-    # 6. Generate answer using Gemini
-    try:
-
-        client = genai.Client(
-            api_key=api_key
-        )
-
-        response = client.models.generate_content(
-            model=os.getenv(
-                "LLM_MODEL",
-                "gemini-2.5-flash"
-            ),
-            contents=prompt
-        )
-
-        answer = response.text
-
-        if not answer:
-            raise ValueError(
-                "Gemini returned an empty response."
+            results = hybrid_search(
+                session,
+                query,
+                k=10
             )
 
-    except Exception as e:
+            for item in results:
 
-        raise HTTPException(
-            502,
-            f"LLM call failed: {e}"
-        )
+                chunk_id = item["id"]
 
-    # 7. Return final answer and sources
+                if chunk_id not in all_candidates:
+
+                    all_candidates[chunk_id] = item
+
+                else:
+
+                    all_candidates[chunk_id][
+                        "rrf_score"
+                    ] += item["rrf_score"]
+
+    candidates = sorted(
+        all_candidates.values(),
+        key=lambda item: item["rrf_score"],
+        reverse=True
+    )
+
     return {
-        "answer": answer,
-        "original_query": q,
-        "rewritten_query": rewritten_q,
+        "candidates": candidates
+    }
+
+
+# --------------------------------------------------
+# AGENT NODE 3: RERANK DOCUMENTS
+# --------------------------------------------------
+
+def rerank_documents(state: AgentState):
+
+    sources = rerank_results(
+        state["question"],
+        state["candidates"],
+        top_k=5
+    )
+
+    return {
         "sources": sources
     }
 
 
 # --------------------------------------------------
-# REINDEX SINGLE DOCUMENT
+# AGENT NODE 4: EVALUATE CONTEXT
+# --------------------------------------------------
+
+def evaluate_context(state: AgentState):
+
+    sources = state["sources"]
+
+    if not sources:
+
+        return {
+            "context_sufficient": False
+        }
+
+    context = "\n\n".join(
+        item["content"]
+        for item in sources
+    )
+
+    try:
+
+        client = get_gemini_client()
+
+        prompt = f"""
+You are evaluating retrieved evidence for a RAG system.
+
+Question:
+{state["question"]}
+
+Retrieved context:
+{context}
+
+Determine whether the context contains enough relevant
+information to answer the question.
+
+Return only YES or NO.
+"""
+
+        response = client.models.generate_content(
+            model=LLM_MODEL,
+            contents=prompt
+        )
+
+        result = (response.text or "").strip().upper()
+
+        sufficient = result.startswith("YES")
+
+    except Exception as error:
+
+        logger.warning(
+            "Context evaluation failed: %s",
+            error
+        )
+
+        sufficient = bool(sources)
+
+    return {
+        "context_sufficient": sufficient
+    }
+
+
+# --------------------------------------------------
+# AGENT NODE 5: REFINE AND RETRY
+# --------------------------------------------------
+
+def refine_query(state: AgentState):
+
+    question = state["question"]
+
+    current_queries = state["sub_queries"]
+
+    refined = []
+
+    for query in current_queries:
+
+        refined.append(
+            f"Relevant evidence and details about: {query}"
+        )
+
+    if question not in refined:
+        refined.append(question)
+
+    return {
+        "sub_queries": refined[:4],
+        "retry_count": state["retry_count"] + 1
+    }
+
+
+# --------------------------------------------------
+# AGENT NODE 6: GENERATE ANSWER
+# --------------------------------------------------
+
+def generate_answer(state: AgentState):
+
+    sources = state["sources"]
+
+    if not sources:
+
+        return {
+            "answer": (
+                "I could not find sufficient information "
+                "in the uploaded documents."
+            )
+        }
+
+    context_parts = []
+
+    for index, source in enumerate(sources, start=1):
+
+        context_parts.append(
+            f"[{index}] Document: {source['filename']}\n"
+            f"Content: {source['content']}"
+        )
+
+    context = "\n\n".join(context_parts)
+
+    client = get_gemini_client()
+
+    prompt = f"""
+You are ContextIQ, an enterprise knowledge assistant.
+
+Answer the user's question using ONLY the supplied context.
+
+User question:
+{state["question"]}
+
+Retrieved context:
+{context}
+
+Instructions:
+1. Do not invent facts.
+2. If the context does not contain the answer, say so.
+3. Cite supporting sources using [1], [2], etc.
+4. Use multiple citations when necessary.
+5. Do not cite sources that do not support the claim.
+6. Provide a clear, structured answer.
+
+Answer:
+"""
+
+    try:
+
+        response = client.models.generate_content(
+            model=LLM_MODEL,
+            contents=prompt
+        )
+
+        answer = (
+            response.text or
+            "Unable to generate an answer."
+        ).strip()
+
+    except Exception as error:
+
+        logger.exception("Answer generation failed")
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"LLM generation failed: {str(error)}"
+        )
+
+    return {
+        "answer": answer
+    }
+
+
+# --------------------------------------------------
+# LANGGRAPH ROUTING
+# --------------------------------------------------
+
+def route_after_evaluation(state: AgentState):
+
+    if state["context_sufficient"]:
+        return "generate"
+
+    if state["retry_count"] < 1:
+        return "refine"
+
+    return "generate"
+
+
+# --------------------------------------------------
+# BUILD LANGGRAPH WORKFLOW
+# --------------------------------------------------
+
+def build_agent():
+
+    graph = StateGraph(AgentState)
+
+    graph.add_node(
+        "analyze",
+        analyze_question
+    )
+
+    graph.add_node(
+        "retrieve",
+        retrieve_documents
+    )
+
+    graph.add_node(
+        "rerank",
+        rerank_documents
+    )
+
+    graph.add_node(
+        "evaluate",
+        evaluate_context
+    )
+
+    graph.add_node(
+        "refine",
+        refine_query
+    )
+
+    graph.add_node(
+        "generate",
+        generate_answer
+    )
+
+    graph.add_edge(START, "analyze")
+
+    graph.add_edge("analyze", "retrieve")
+
+    graph.add_edge("retrieve", "rerank")
+
+    graph.add_edge("rerank", "evaluate")
+
+    graph.add_conditional_edges(
+        "evaluate",
+        route_after_evaluation,
+        {
+            "generate": "generate",
+            "refine": "refine"
+        }
+    )
+
+    graph.add_edge("refine", "retrieve")
+
+    graph.add_edge("generate", END)
+
+    return graph.compile()
+
+
+agent = build_agent()
+
+
+# --------------------------------------------------
+# BASIC ENDPOINTS
+# --------------------------------------------------
+
+@app.get("/")
+def home():
+
+    return {
+        "message": "Welcome to ContextIQ",
+        "version": "2.0.0",
+        "architecture": "Agentic RAG with LangGraph"
+    }
+
+
+@app.get("/health")
+def health():
+
+    return {
+        "status": "healthy"
+    }
+
+
+# --------------------------------------------------
+# UPLOAD DOCUMENT
+# --------------------------------------------------
+
+@app.post("/upload")
+async def upload_document(file: UploadFile = File(...)):
+
+    filename = file.filename or ""
+
+    extension = filename.lower().split(".")[-1]
+
+    if extension not in [
+        "pdf",
+        "docx",
+        "csv",
+        "txt",
+        "md"
+    ]:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Supported formats: PDF, DOCX, CSV, TXT, MD"
+        )
+
+    file_bytes = await file.read()
+
+    if not file_bytes:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file is empty"
+        )
+
+    content = extract_text(
+        file_bytes,
+        filename
+    )
+
+    if not content.strip():
+
+        raise HTTPException(
+            status_code=400,
+            detail="No readable text found in the document"
+        )
+
+    with Session(engine) as session:
+
+        doc = Document(
+            filename=filename,
+            content=content,
+            doc_metadata={
+                "file_type": extension
+            }
+        )
+
+        session.add(doc)
+
+        session.commit()
+
+        session.refresh(doc)
+
+        index_document(session, doc)
+
+        return {
+            "message": "Document uploaded and indexed successfully",
+            "document_id": doc.id,
+            "filename": doc.filename
+        }
+
+
+# --------------------------------------------------
+# LIST DOCUMENTS
+# --------------------------------------------------
+
+@app.get("/documents")
+def list_documents():
+
+    with Session(engine) as session:
+
+        documents = session.scalars(
+            select(Document).order_by(
+                Document.created_at.desc()
+            )
+        ).all()
+
+        return [
+            {
+                "id": doc.id,
+                "filename": doc.filename,
+                "created_at": doc.created_at
+            }
+            for doc in documents
+        ]
+
+
+# --------------------------------------------------
+# BASIC HYBRID SEARCH ENDPOINT
+# --------------------------------------------------
+
+@app.get("/search")
+def search_documents(q: str, k: int = 5):
+
+    if k < 1 or k > 50:
+
+        raise HTTPException(
+            status_code=400,
+            detail="k must be between 1 and 50"
+        )
+
+    with Session(engine) as session:
+
+        results = hybrid_search(
+            session,
+            q,
+            k
+        )
+
+    return {
+        "query": q,
+        "results": results
+    }
+
+
+# --------------------------------------------------
+# QUERY REWRITING TEST
+# --------------------------------------------------
+
+@app.get("/rewrite-test")
+def rewrite_test(q: str):
+
+    return {
+        "original_query": q,
+        "rewritten_query": rewrite_query(q)
+    }
+
+
+# --------------------------------------------------
+# QUERY DECOMPOSITION TEST
+# --------------------------------------------------
+
+@app.get("/decompose-test")
+def decompose_test(q: str):
+
+    rewritten = rewrite_query(q)
+
+    return {
+        "original_query": q,
+        "rewritten_query": rewritten,
+        "sub_queries": decompose_query(rewritten)
+    }
+
+
+# --------------------------------------------------
+# RERANKING TEST
+# --------------------------------------------------
+
+@app.get("/rerank-test")
+def rerank_test(q: str, k: int = 5):
+
+    if k < 1 or k > 50:
+
+        raise HTTPException(
+            status_code=400,
+            detail="k must be between 1 and 50"
+        )
+
+    with Session(engine) as session:
+
+        candidates = hybrid_search(
+            session,
+            q,
+            k * 3
+        )
+
+    sources = rerank_results(
+        q,
+        candidates,
+        k
+    )
+
+    return {
+        "query": q,
+        "sources": sources
+    }
+
+
+# --------------------------------------------------
+# AGENTIC ASK ENDPOINT
+# --------------------------------------------------
+
+@app.get("/ask")
+def ask(q: str, k: int = 5):
+
+    if k < 1 or k > 20:
+
+        raise HTTPException(
+            status_code=400,
+            detail="k must be between 1 and 20"
+        )
+
+    try:
+
+        result = agent.invoke({
+
+            "question": q,
+
+            "rewritten_query": "",
+
+            "sub_queries": [],
+
+            "candidates": [],
+
+            "sources": [],
+
+            "context_sufficient": False,
+
+            "retry_count": 0,
+
+            "answer": ""
+
+        })
+
+        sources = result["sources"][:k]
+
+        return {
+            "original_query": result["question"],
+            "rewritten_query": result["rewritten_query"],
+            "sub_queries": result["sub_queries"],
+            "retry_count": result["retry_count"],
+            "context_sufficient": result["context_sufficient"],
+            "answer": result["answer"],
+            "sources": sources
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+
+        logger.exception("Agent workflow failed")
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Agent workflow failed: {str(error)}"
+        )
+
+
+# --------------------------------------------------
+# REINDEX ONE DOCUMENT
 # --------------------------------------------------
 
 @app.post("/reindex/{doc_id}")
-def reindex(doc_id: int):
+def reindex_document(doc_id: int):
 
     with Session(engine) as session:
 
@@ -786,18 +1091,18 @@ def reindex(doc_id: int):
         )
 
         if not doc:
+
             raise HTTPException(
-                404,
-                "Document not found"
+                status_code=404,
+                detail="Document not found"
             )
 
-        return {
-            "id": doc.id,
-            "chunks": index_document(
-                session,
-                doc
-            )
-        }
+        index_document(session, doc)
+
+    return {
+        "message": "Document reindexed successfully",
+        "document_id": doc_id
+    }
 
 
 # --------------------------------------------------
@@ -809,20 +1114,22 @@ def reindex_all():
 
     with Session(engine) as session:
 
-        docs = session.scalars(
+        documents = session.scalars(
             select(Document)
         ).all()
 
-        return [
-            {
-                "id": d.id,
-                "chunks": index_document(
-                    session,
-                    d
-                )
-            }
-            for d in docs
-        ]
+        count = 0
+
+        for doc in documents:
+
+            index_document(session, doc)
+
+            count += 1
+
+    return {
+        "message": "All documents reindexed successfully",
+        "documents_reindexed": count
+    }
 
 
 # --------------------------------------------------
@@ -840,20 +1147,17 @@ def delete_document(doc_id: int):
         )
 
         if not doc:
-            raise HTTPException(
-                404,
-                "Document not found"
-            )
 
-        session.execute(
-            delete(Chunk).where(
-                Chunk.document_id == doc_id
+            raise HTTPException(
+                status_code=404,
+                detail="Document not found"
             )
-        )
 
         session.delete(doc)
+
         session.commit()
 
-        return {
-            "deleted": doc_id
-        }
+    return {
+        "message": "Document deleted successfully",
+        "document_id": doc_id
+    }
