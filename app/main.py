@@ -1,4 +1,6 @@
-
+import ast
+import operator
+import json
 import os
 import io
 import csv
@@ -21,6 +23,59 @@ from langgraph.graph import StateGraph, START, END
 
 from app.database import engine
 from app.models import Document, Chunk
+
+
+
+def safe_calculator(expression: str):
+    if len(expression) > 100:
+        raise ValueError("Expression is too long.")
+
+    allowed_operators = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+    }
+
+    def calculate(node):
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError("Only numeric values are allowed.")
+            return node.value
+
+        if isinstance(node, ast.BinOp):
+            op_type = type(node.op)
+
+            if op_type not in allowed_operators:
+                raise ValueError("Unsupported operator.")
+
+            left = calculate(node.left)
+            right = calculate(node.right)
+
+            if op_type == ast.Pow and abs(right) > 100:
+                raise ValueError("Exponent is too large.")
+
+            result = allowed_operators[op_type](left, right)
+
+            if abs(result) > 1e100:
+                raise ValueError("Result is too large.")
+
+            return result
+
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = calculate(node.operand)
+            return value if isinstance(node.op, ast.UAdd) else -value
+
+        raise ValueError("Invalid mathematical expression.")
+
+    try:
+        tree = ast.parse(expression, mode="eval")
+        return calculate(tree.body)
+    except ZeroDivisionError:
+        raise ValueError("Cannot divide by zero.")
 
 
 # --------------------------------------------------
@@ -551,22 +606,170 @@ def document_search_tool(
     )
 
 
+def safe_calculator(expression: str):
+    if len(expression) > 100:
+        raise ValueError("Expression is too long.")
+
+    allowed_operators = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+        ast.USub: operator.neg,
+        ast.UAdd: operator.pos,
+    }
+
+    def calculate(node):
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError("Only numeric values are allowed.")
+            return node.value
+
+        if isinstance(node, ast.BinOp):
+            operation = allowed_operators.get(type(node.op))
+
+            if operation is None:
+                raise ValueError("Unsupported operator.")
+
+            left = calculate(node.left)
+            right = calculate(node.right)
+
+            if isinstance(node.op, ast.Pow) and abs(right) > 10:
+                raise ValueError("Exponent is too large.")
+
+            result = operation(left, right)
+
+            if abs(result) > 1e100:
+                raise ValueError("Result is too large.")
+
+            return result
+
+        if isinstance(node, ast.UnaryOp):
+            operation = allowed_operators.get(type(node.op))
+
+            if operation is None:
+                raise ValueError("Unsupported operator.")
+
+            return operation(calculate(node.operand))
+
+        raise ValueError("Invalid arithmetic expression.")
+
+    try:
+        tree = ast.parse(expression, mode="eval")
+        result = calculate(tree.body)
+        return str(result)
+
+    except (SyntaxError, ZeroDivisionError, OverflowError) as error:
+        raise ValueError(f"Calculation failed: {error}")
+
+
+
+def execute_calculator(state: AgentState):
+    expression = state["tool_input"]
+
+    try:
+        result = safe_calculator(expression)
+
+        return {
+            "tool_result": str(result),
+            "context_sufficient": True,
+            "sources": []
+        }
+
+    except (ValueError, SyntaxError, OverflowError) as error:
+        return {
+            "tool_result": f"Calculation error: {error}",
+            "context_sufficient": False,
+            "sources": []
+        }
+    
+
+
+
 # --------------------------------------------------
 # AGENT NODE: SELECT TOOL
 # --------------------------------------------------
 
+
 def select_tool(state: AgentState):
+    question = state["question"]
 
-    question = state["question"].lower()
+        # Detect explicit arithmetic expressions
+    tokens = re.findall(
+        r"\d+(?:\.\d+)?|\*\*|//|[()+\-*/%]",
+        question
+    )
 
-    # Document search is the default tool
-    selected_tool = "document_search"
+    operators = {"+", "-", "*", "/", "//", "%", "**"}
 
-    return {
-        "selected_tool": selected_tool,
-        "tool_input": question
-    }
+    if any(token in operators for token in tokens):
+        expression = " ".join(tokens)
 
+        return {
+            "selected_tool": "calculator",
+            "tool_input": expression
+        }
+
+    prompt = f"""
+    You are a tool-selection agent.
+
+    Available tools:
+
+    1. document_search:
+       Use this to answer questions requiring information
+       from uploaded documents.
+
+    2. calculator:
+       Use this for mathematical calculations and arithmetic.
+       Extract only the mathematical expression to calculate.
+
+    User question: {question}
+
+    Return ONLY valid JSON in this exact format:
+
+    For document search:
+    {{"tool": "document_search", "input": "{question}"}}
+
+    For calculation:
+    {{"tool": "calculator", "input": "100 + 50"}}
+
+    Never select calculator for questions about document facts.
+    If uncertain, select document_search.
+    """
+
+    try:
+        client = get_gemini_client()
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt
+        )
+
+        selection = json.loads(response.text.strip())
+
+        selected_tool = selection.get("tool")
+        tool_input = selection.get("input", "")
+
+        if selected_tool not in ["document_search", "calculator"]:
+            raise ValueError("Invalid tool selection")
+
+        if not isinstance(tool_input, str) or not tool_input.strip():
+            raise ValueError("Invalid tool input")
+
+        return {
+            "selected_tool": selected_tool,
+            "tool_input": tool_input
+        }
+
+    except Exception as error:
+        logging.warning(f"Tool selection failed: {error}")
+
+        return {
+            "selected_tool": "document_search",
+            "tool_input": question
+        }
 
 
 # --------------------------------------------------
@@ -701,6 +904,19 @@ def refine_query(state: AgentState):
 
 def generate_answer(state: AgentState):
 
+    # Handle calculator results
+    if state["selected_tool"] == "calculator":
+
+        result = state["tool_result"]
+
+        if result.startswith("Calculation error:"):
+            return {"answer": result}
+
+        return {
+            "answer": f"The result is {result}."
+        }
+
+    # Existing document-search logic
     sources = state["sources"]
 
     if not sources:
@@ -711,6 +927,7 @@ def generate_answer(state: AgentState):
                 "in the uploaded documents."
             )
         }
+
 
     context_parts = []
 
@@ -797,16 +1014,16 @@ def route_after_evaluation(state: AgentState):
 # --------------------------------------------------
 
 def route_to_tool(state: AgentState):
-
-    if state["selected_tool"] == "document_search":
-        return "document_search"
+    if state["selected_tool"] == "calculator":
+        return "calculator"
 
     return "document_search"
+
 
 def build_agent():
 
     graph = StateGraph(AgentState)
-
+    
     graph.add_node(
         "analyze",
         analyze_question
@@ -841,6 +1058,7 @@ def build_agent():
         "generate",
         generate_answer
     )
+    graph.add_node("calculate", execute_calculator)
 
     graph.add_edge(START, "analyze")
 
@@ -850,9 +1068,11 @@ def build_agent():
         "select_tool",
         route_to_tool,
         {
-            "document_search": "retrieve"
+            "document_search": "retrieve",
+            "calculator": "calculate"
         }
     )
+    graph.add_edge("calculate", "generate")
 
     graph.add_edge("retrieve", "rerank")
 
