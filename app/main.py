@@ -475,10 +475,13 @@ class AgentState(TypedDict):
     context_sufficient: bool
     retry_count: int
 
+    # Tool-calling state
+    selected_tool: str
+    tool_input: str
+    tool_result: str
+
     answer: str
 
-
-# --------------------------------------------------
 # AGENT NODE 1: ANALYZE QUESTION
 # --------------------------------------------------
 
@@ -505,18 +508,26 @@ def analyze_question(state: AgentState):
 # AGENT NODE 2: RETRIEVE DOCUMENTS
 # --------------------------------------------------
 
-def retrieve_documents(state: AgentState):
+
+# --------------------------------------------------
+# TOOL 1: DOCUMENT SEARCH
+# --------------------------------------------------
+
+def document_search_tool(
+    queries: list[str],
+    k: int = 10
+) -> list[dict]:
 
     all_candidates = {}
 
     with Session(engine) as session:
 
-        for query in state["sub_queries"]:
+        for query in queries:
 
             results = hybrid_search(
                 session,
                 query,
-                k=10
+                k=k
             )
 
             for item in results:
@@ -529,18 +540,53 @@ def retrieve_documents(state: AgentState):
 
                 else:
 
-                    all_candidates[chunk_id][
-                        "rrf_score"
-                    ] += item["rrf_score"]
+                    all_candidates[chunk_id]["rrf_score"] += (
+                        item["rrf_score"]
+                    )
 
-    candidates = sorted(
+    return sorted(
         all_candidates.values(),
         key=lambda item: item["rrf_score"],
         reverse=True
     )
 
+
+# --------------------------------------------------
+# AGENT NODE: SELECT TOOL
+# --------------------------------------------------
+
+def select_tool(state: AgentState):
+
+    question = state["question"].lower()
+
+    # Document search is the default tool
+    selected_tool = "document_search"
+
     return {
-        "candidates": candidates
+        "selected_tool": selected_tool,
+        "tool_input": question
+    }
+
+
+
+# --------------------------------------------------
+# AGENT NODE 2: EXECUTE DOCUMENT SEARCH TOOL
+# --------------------------------------------------
+
+def retrieve_documents(state: AgentState):
+
+    candidates = document_search_tool(
+        queries=state["sub_queries"],
+        k=10
+    )
+
+    return {
+        "candidates": candidates,
+        "selected_tool": "document_search",
+        "tool_input": str(state["sub_queries"]),
+        "tool_result": (
+            f"Retrieved {len(candidates)} document chunks."
+        )
     }
 
 
@@ -746,6 +792,17 @@ def route_after_evaluation(state: AgentState):
 # BUILD LANGGRAPH WORKFLOW
 # --------------------------------------------------
 
+# --------------------------------------------------
+# TOOL ROUTING
+# --------------------------------------------------
+
+def route_to_tool(state: AgentState):
+
+    if state["selected_tool"] == "document_search":
+        return "document_search"
+
+    return "document_search"
+
 def build_agent():
 
     graph = StateGraph(AgentState)
@@ -754,6 +811,11 @@ def build_agent():
         "analyze",
         analyze_question
     )
+
+    graph.add_node(
+        "select_tool",
+        select_tool
+   )
 
     graph.add_node(
         "retrieve",
@@ -782,7 +844,15 @@ def build_agent():
 
     graph.add_edge(START, "analyze")
 
-    graph.add_edge("analyze", "retrieve")
+    graph.add_edge("analyze", "select_tool")
+
+    graph.add_conditional_edges(
+        "select_tool",
+        route_to_tool,
+        {
+            "document_search": "retrieve"
+        }
+    )
 
     graph.add_edge("retrieve", "rerank")
 
@@ -805,6 +875,7 @@ def build_agent():
 
 
 agent = build_agent()
+
 
 
 # --------------------------------------------------
@@ -1046,6 +1117,9 @@ def ask(q: str, k: int = 5):
             "context_sufficient": False,
 
             "retry_count": 0,
+            "selected_tool": "",
+            "tool_input": "",
+            "tool_result": "",
 
             "answer": ""
 
@@ -1059,6 +1133,9 @@ def ask(q: str, k: int = 5):
             "sub_queries": result["sub_queries"],
             "retry_count": result["retry_count"],
             "context_sufficient": result["context_sufficient"],
+            "selected_tool": result["selected_tool"],
+            "tool_input": result["tool_input"],
+            "tool_result": result["tool_result"],
             "answer": result["answer"],
             "sources": sources
         }
